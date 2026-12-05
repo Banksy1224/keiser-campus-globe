@@ -1,7 +1,10 @@
 # Keiser Campus Globe — AI concierge backend
 
-A tiny Express proxy that powers the globe's **AI concierge** via the Claude API,
-keeping your `ANTHROPIC_API_KEY` server-side (never in the browser).
+A tiny Express proxy that powers the globe's **AI concierge**. `POST /api/chat`
+calls Claude through TanStack AI (`@tanstack/ai` + `@tanstack/ai-anthropic`)
+on the server. `ANTHROPIC_API_KEY` stays in the server environment. The GitHub
+Pages client still posts `{ messages, campuses }` to `VITE_AI_ENDPOINT` and
+reads one JSON body, `{ reply, campusIds }`.
 
 It exposes:
 
@@ -66,8 +69,10 @@ saved and was not emailed, and points them at phone or apply. It does not say
 admissions was already notified.
 
 The frontend sends the conversation + campus roster; the server asks **Claude
-Opus 4.8** (with a structured-output schema) for a short reply and the campus IDs
-the globe should fly to.
+Opus 4.8** through TanStack AI (same system prompt, campus roster, and
+structured-output schema) for a short reply and the campus IDs the globe
+should fly to. The model stream is collected on the server. The HTTP response
+is still one JSON object. RFI routes are unchanged.
 
 ## Deploy to Railway
 
@@ -75,7 +80,8 @@ the globe should fly to.
 2. **Set the service Root Directory to `server`** (Settings → Root Directory).
    Railway then builds/runs this folder via Nixpacks (`npm install` → `npm start`).
 3. Add variables (Settings → Variables):
-   - `ANTHROPIC_API_KEY` — your Claude API key (only required for `/api/chat`)
+   - `ANTHROPIC_API_KEY` — your Claude API key (only required for `/api/chat`;
+     read on the server when the TanStack Anthropic adapter is created)
    - `ALLOWED_ORIGIN` — `https://banksy1224.github.io` (locks CORS and
      `POST /api/chat` to the live site; other origins get 403, missing Origin
      gets 401). Comma-separate extra origins if you need them. `*` or unset
@@ -114,5 +120,6 @@ Then run the frontend with `VITE_AI_ENDPOINT=http://localhost:8787` in `.env.loc
 
 ## Cost
 
-Each concierge message is one Claude Opus 4.8 call (usage-based). Swap the model
-in `index.js` (e.g. `claude-sonnet-4-6`) for lower cost/latency if desired.
+Each concierge message is one Claude Opus 4.8 call (usage-based). Swap
+`CONCIERGE_MODEL` in `index.js` (e.g. `claude-sonnet-4-6`) for lower
+cost/latency if desired.
