@@ -1,9 +1,13 @@
 // Keiser Campus Globe — AI concierge backend.
 //
 // A tiny Express proxy so the Claude API key never ships to the browser. The
-// frontend POSTs the conversation plus the campus roster; we ask Claude (with a
-// structured-output schema) for a short reply and the campus IDs the globe
-// should fly to, then return that JSON.
+// frontend POSTs the conversation plus the campus roster; TanStack AI's
+// server-side Anthropic adapter asks Claude (with the same structured-output
+// schema) for a short reply and the campus IDs the globe should fly to, then
+// we return that JSON. The Pages client still gets one JSON body — the model
+// stream is collected on the server. No provider adapter, devtools panel, or
+// API key is shipped to the browser. ANTHROPIC_API_KEY is read only from the
+// server environment.
 //
 // Env:
 //   ANTHROPIC_API_KEY  (required) — your Claude API key
@@ -19,11 +23,13 @@
 //   - 300 requests / 10 min per Origin
 //   - JSON body capped at 64kb (413)
 
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import cors from "cors";
-import Anthropic from "@anthropic-ai/sdk";
+import { chat } from "@tanstack/ai";
+import { createAnthropicChat } from "@tanstack/ai-anthropic";
 import { registerRfiRoutes } from "./rfi-routes.js";
 import { clientIp } from "./client-ip.js";
 import {
@@ -38,10 +44,45 @@ import {
   normalizeOrigin,
 } from "./chat-guard.js";
 
-let anthropic;
-function anthropicClient() {
-  if (!anthropic) anthropic = new Anthropic();
-  return anthropic;
+/** Same model the concierge used before the TanStack AI adapter. */
+export const CONCIERGE_MODEL = "claude-opus-4-8";
+const CONCIERGE_MAX_TOKENS = 1024;
+
+/**
+ * Same JSON schema previously sent as Anthropic `output_config.format`.
+ * A plain JSON Schema (not Zod) so the server can stay on Zod 3, which RFI
+ * already uses. Zod 3 validates but does not expose `~standard.jsonSchema`,
+ * and TanStack AI rejects that combination as `outputSchema`.
+ */
+const CONCIERGE_OUTPUT_SCHEMA = {
+  type: "object",
+  properties: {
+    reply: { type: "string" },
+    campusIds: { type: "array", items: { type: "string" } },
+  },
+  required: ["reply", "campusIds"],
+  additionalProperties: false,
+};
+
+/**
+ * Server-only adapter. `createAnthropicChat` takes the key we pass and does
+ * not read `window.env`, request bodies, or other credential variables.
+ */
+export function createConciergeAdapter() {
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (typeof apiKey !== "string" || apiKey.length === 0) {
+    throw new Error("ANTHROPIC_API_KEY is not set");
+  }
+  return createAnthropicChat(CONCIERGE_MODEL, apiKey);
+}
+
+function normalizeConciergeResult(parsed, validIds) {
+  const result = parsed && typeof parsed === "object" ? parsed : {};
+  const campusIds = Array.isArray(result.campusIds) ? result.campusIds : [];
+  return {
+    reply: result.reply || "Sorry, I didn't catch that — could you rephrase?",
+    campusIds: campusIds.filter((id) => validIds.has(id)),
+  };
 }
 
 function corsOrigin(origin, callback) {
@@ -64,7 +105,7 @@ function jsonErrorHandler(err, _req, res, next) {
   return res.status(500).json({ error: "server_error" });
 }
 
-async function handleChat(req, res) {
+async function handleChat(req, res, adapterForRequest) {
   try {
     const { messages, campuses } = req.body ?? {};
     if (!Array.isArray(messages) || !Array.isArray(campuses)) {
@@ -103,43 +144,35 @@ async function handleChat(req, res) {
       content: String(m.content ?? "").slice(0, 2000),
     }));
 
-    const response = await anthropicClient().messages.create({
-      model: "claude-opus-4-8",
-      max_tokens: 1024,
-      system,
-      messages: convo,
-      output_config: {
-        format: {
-          type: "json_schema",
-          schema: {
-            type: "object",
-            properties: {
-              reply: { type: "string" },
-              campusIds: { type: "array", items: { type: "string" } },
-            },
-            required: ["reply", "campusIds"],
-            additionalProperties: false,
-          },
-        },
-      },
-    });
-
-    const text = response.content.find((b) => b.type === "text")?.text ?? "{}";
-    let parsed;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = { reply: text, campusIds: [] };
-    }
-
     // Only return ids that actually exist in the roster the client sent.
     const validIds = new Set(campuses.map((c) => c.id));
-    parsed.campusIds = (parsed.campusIds || []).filter((id) => validIds.has(id));
-    parsed.reply = parsed.reply || "Sorry, I didn't catch that — could you rephrase?";
 
-    res.json(parsed);
+    let parsed;
+    try {
+      // `outputSchema` makes chat() return the object. The Pages client still
+      // receives one JSON response; TanStack collects the model stream here.
+      parsed = await chat({
+        adapter: adapterForRequest(),
+        threadId: randomUUID(),
+        systemPrompts: [system],
+        messages: convo,
+        outputSchema: CONCIERGE_OUTPUT_SCHEMA,
+        modelOptions: { max_tokens: CONCIERGE_MAX_TOKENS },
+      });
+    } catch (err) {
+      const rawText = err && typeof err.rawText === "string" ? err.rawText : undefined;
+      if (rawText === undefined) throw err;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = { reply: rawText, campusIds: [] };
+      }
+    }
+
+    res.json(normalizeConciergeResult(parsed, validIds));
   } catch (err) {
-    console.error("concierge error:", err);
+    const message = err instanceof Error ? err.message : "unknown error";
+    console.error("concierge error:", message);
     res.status(500).json({ error: "concierge_unavailable" });
   }
 }
@@ -155,6 +188,13 @@ export function createApp(options = {}) {
   const allowOrigin = createRateLimiter(chatOriginLimit, chatOriginWindowMs);
   const defaultJson = express.json({ limit: "1mb" });
   const chatJson = express.json({ limit: chatBodyLimit });
+  const injectedAdapter = options.chatAdapter;
+  let cachedAdapter;
+  function adapterForRequest() {
+    if (injectedAdapter) return injectedAdapter;
+    if (!cachedAdapter) cachedAdapter = createConciergeAdapter();
+    return cachedAdapter;
+  }
 
   const app = express();
   app.disable("x-powered-by");
@@ -188,7 +228,7 @@ export function createApp(options = {}) {
       return next();
     },
     chatJson,
-    handleChat,
+    (req, res) => handleChat(req, res, adapterForRequest),
   );
 
   app.use(jsonErrorHandler);
